@@ -1,0 +1,15 @@
+{
+  "workspace": "/path/to/target/repository",
+  "plans_dir": "plans",
+  "agent": "codex",
+  "model": null,
+  "reasoning_effort": null,
+  "retry_delay_seconds": 10.0,
+  "poll_interval_seconds": 15.0,
+  "max_attempts": 0,
+  "codex_search": false,
+  "full_agent_log": false,
+  "max_log_chars": 8000,
+  "stop_on_blocked": false,
+  "exit_when_idle": false
+}
