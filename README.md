@@ -53,7 +53,9 @@ Scratch plan trees like `plan_list/` are gitignored; committed content is limite
 - Launches `codex` or `copilot` non-interactively in the target workspace.
 - Requires the agent to maintain a machine-readable `agent_status.json` and a markdown `agent_report.md` under the run directory.
 - Relaunches the agent if it exits before the plan is complete.
-- Stops when the agent sets `agent_status.json` → `"status": "completed"` (or when `--stop-on-blocked` and status is `blocked`).
+- Optional **verification attempts** after `status: completed` (`--completion-verification-attempts` / manifest) before the run is considered finished.
+- Queue advances when `runner_state` is `completed`, or `abandoned` if `advance_on_abandoned` is true (agent declares the plan cannot be completed).
+- Stops when the agent sets `agent_status.json` → `"status": "completed"` (after optional verifications), or when `--stop-on-blocked` and status is `blocked`.
 
 ## Artifacts
 

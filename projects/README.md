@@ -49,6 +49,12 @@ uv run python -m autoresearch.project_runner \
 | `max_log_chars` | 摘要日志最大字符数 |
 | `stop_on_blocked` | `agent_status=blocked` 时是否终止 |
 | `exit_when_idle` | 无待执行计划时是否退出（否则一直轮询） |
+| `completion_verification_attempts` | 在 Agent 将 `agent_status` 标为 `completed` 之后，再跑几轮**仅复核**的 attempt；`0` 表示不复核（与旧行为一致） |
+| `verification_require_exit_zero` | 每一轮复核 attempt 是否要求 CLI 进程退出码为 `0` 才算通过 |
+| `trust_existing_completed` | 若启动时 `agent_status` 已是 `completed`：为 `true` 时视为可结束（若 `completion_verification_attempts>0` 则先跑复核）；为 `false` 时不短路，会再跑主 attempt |
+| `advance_on_abandoned` | 当 `runner_state` 为 `abandoned`（Agent 声明无法完成）时，是否**进入队列中的下一计划**；`false` 时该计划会一直处于待处理 |
+
+计划扫描会**忽略**各目录下的 `README.md`（大小写不敏感），避免说明文件被当成任务。
 
 队列状态与运行产物仍写在仓库根下的 `runs/queues/` 与 `runs/agents/`（见主 `README.md`）。
 

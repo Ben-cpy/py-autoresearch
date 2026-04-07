@@ -49,6 +49,10 @@ def build_namespace(
         max_log_chars=int(data.get("max_log_chars", 8000)),
         stop_on_blocked=bool(data.get("stop_on_blocked", False)),
         exit_when_idle=bool(data.get("exit_when_idle", False)),
+        completion_verification_attempts=int(data.get("completion_verification_attempts", 0)),
+        verification_require_exit_zero=bool(data.get("verification_require_exit_zero", False)),
+        trust_existing_completed=bool(data.get("trust_existing_completed", True)),
+        advance_on_abandoned=bool(data.get("advance_on_abandoned", True)),
     )
 
 

@@ -52,7 +52,7 @@ uv run python -m autoresearch.project_runner --project projects/你的项目目�
 | 概念 | 旧本地训练轨（已移除） | 当前 Agent 轨 |
 |------|------------------------|---------------|
 | 配置 / 任务列表 | `projects/*.json` 中 `experiments[]` + `defaults` 深度合并 | 一个 Markdown = 一个任务；`task_runner` 扫描目录下 `*.md` 排序后依次执行 |
-| 「跑完再停」 | `train.py --loop`：跳过已满足完成标准的实验 | `agent_runner`：仅当 `agent_status.json` 中 `status == "completed"` 时终止（若启用 `--stop-on-blocked`，则 `blocked` 也可终止） |
+| 「跑完再停」 | `train.py --loop`：跳过已满足完成标准的实验 | `agent_runner`：在 `agent_status.json` 为 `completed` 且（若配置了 `completion_verification_attempts`）复核通过时终止；可选 `abandoned` 结束本计划并进入队列下一项（见 manifest）。若启用 `--stop-on-blocked`，则 `blocked` 也可终止。 |
 | 中断恢复 | 未完成的 run + checkpoint + `config_signature` | 同一 `plan + workspace` 下最近的未完成 `runner_state.json`；**工作区与 Agent 写入的状态**即续跑依据，无 `.pt` checkpoint |
 | 完成标准（机器复核） | `results.tsv`：`required_successful_runs`、可选 `target_val_bpb_lte` | **终止条件**由 Agent 写入 JSON：`"status": "completed"`。Runner **不**读取 TSV、**不**自动校验指标 |
 | 可复现 / 审计产物 | `resolved_config.json`、`source.diff`、`checkpoints/` | `prompts/attempt_*.md`、`runner_events.jsonl`、日志快照、`agent_report.md`；目标仓库 git 由 Agent 维护，Runner 不强制落 `git diff` |
@@ -88,7 +88,7 @@ runs/queues/<workspace>/<plans-dir>/
 ## 恢复规则
 
 1. Runner 维护 `runner_state.json`；Agent 维护 `agent_status.json`。  
-2. 默认仅当 Agent 标记 `completed` 时正常结束；`blocked` / `failed` / `retry` 会触发再次拉起（除非 `--stop-on-blocked`）。  
+2. 默认仅当 Agent 标记 `completed`（并经可选的复核 attempt）时正常结束；`abandoned` 表示 Agent 声明无法完成本计划（队列是否前进由 `advance_on_abandoned` 控制）；`blocked` / `failed` / `retry` 会触发再次拉起（除非 `--stop-on-blocked`）。  
 3. 使用相同 `plan` + `workspace` 再次执行同一命令时，会自动接续最近未完成的 run（见 `discover_latest_retryable_run`）。
 
 ## 日志策略

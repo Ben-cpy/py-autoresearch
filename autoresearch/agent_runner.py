@@ -14,6 +14,9 @@ from typing import Any
 
 TERMINAL_AGENT_STATUSES = {"completed"}
 RETRYABLE_AGENT_STATUSES = {"running", "blocked", "failed", "retry"}
+# "abandoned" ends the plan run and may advance the queue (see task_runner.is_plan_finished).
+
+EXIT_ABANDONED = 4
 
 
 def utc_now() -> str:
@@ -195,16 +198,18 @@ def render_agent_prompt(
 A. 机器可读状态文件（JSON）：
 {paths.agent_status_path}
 
-格式要求：
+格式要求（下列键名必须保留；**方括号里的中文只是结构示例，禁止照抄**。`completed_items` / `remaining_items` 须根据**下方计划正文**里的验收标准、里程碑、实验步骤**自行归纳**成短句列表，并随进度更新）：
 {{
-  "status": "running" | "completed" | "blocked" | "failed" | "retry",
+  "status": "running" | "completed" | "blocked" | "failed" | "retry" | "abandoned",
   "summary": "一句话总结当前进度",
-  "completed_items": ["已完成事项1", "已完成事项2"],
-  "remaining_items": ["剩余事项1", "剩余事项2"],
-  "artifacts": ["关键结果文件路径1", "关键结果文件路径2"],
+  "completed_items": ["（从本计划拆解出的、已完成条目）", "…"],
+  "remaining_items": ["（从本计划拆解出的、仍待完成条目）", "…"],
+  "artifacts": ["（关键产物路径）", "…"],
   "next_action": "下一步动作",
   "updated_at": "ISO-8601 时间"
 }}
+
+外层 runner **不会**解析计划 Markdown 自动生成清单；**唯一用于判定是否结束跑圈的机器字段**是 `status`。仅当本计划中的实验与验收确实完成时，才将 `status` 设为 `"completed"`。`completed_items` 用于可追溯，应与计划对齐，但不是第二套独立终止条件。
 
 B. 人类可读报告（Markdown）：
 {paths.report_path}
@@ -220,10 +225,55 @@ B. 人类可读报告（Markdown）：
 - 当且仅当计划真的完成并且你已做必要验证时，才把 JSON 里的 status 写成 "completed"。
 - 如果你暂时被卡住，不要把外层流程永久终止；优先写 `blocked` 或 `retry`，并明确剩余动作。
 - 只有在明确无法继续、且需要人类介入时，才写 `blocked`。
+- 若你判定在**当前约束下该计划已无法完成**（硬性缺陷、环境缺失且不可恢复），将 status 写成 `"abandoned"`，并在 summary 中写明原因；外层将结束本计划并可能进入队列中的下一项。
 - 除非计划真正完成，否则不要把任务当作结束。
 
 当前是第 {attempt_index} 次外层启动。
 上一次 agent 状态：
+{status_hint}
+
+计划文档路径：
+{plan_path}
+
+计划文档原文如下：
+
+```md
+{plan_text}
+```
+"""
+
+
+def render_verification_prompt(
+    *,
+    plan_path: Path,
+    workspace: Path,
+    paths: RunnerPaths,
+    plan_text: str,
+    previous_agent_status: dict[str, Any] | None,
+    verification_index: int,
+    verification_total: int,
+) -> str:
+    status_hint = "无"
+    if previous_agent_status is not None:
+        status_hint = json.dumps(previous_agent_status, ensure_ascii=False, indent=2)
+
+    return f"""你现在进入**复核阶段**（第 {verification_index} / {verification_total} 次复核），不是执行新实验任务。
+
+你的工作目录仍是：
+{workspace}
+
+你的目标：
+**独立、对照下方计划正文**，检查此前声称的完成情况是否真实成立：验收标准、里程碑、实验与产出是否都已满足。不要假设“之前一定做对”；请基于工作区中的文件、命令结果与日志自行核实。
+
+你必须更新同一 JSON 文件：
+{paths.agent_status_path}
+
+规则：
+1. 逐项对照计划中的**验收 / 判定门槛 / 预期产出**；若任一项未满足或无法证实，将 `status` 改为 `"retry"` 或 `"failed"`，在 `remaining_items` 中列出缺口，**不要**保持 `"completed"`。
+2. 若经核实全部满足，保持 `status` 为 `"completed"`，并简要说明复核依据（可写在 `summary` 或 `completed_items`）。
+3. 本阶段**不要**将 status 写成 `abandoned`（除非你在复核中确认存在硬性无法完成的缺陷；此时可写 `abandoned` 并说明原因）。
+
+复核前一次 agent 状态：
 {status_hint}
 
 计划文档路径：
@@ -274,8 +324,9 @@ def build_codex_command(
     ]
     if model:
         cmd[2:2] = ["--model", model]
+    # `codex exec` does not accept `--search`; the flag is global: `codex --search exec ...`
     if search:
-        cmd.insert(2, "--search")
+        cmd.insert(1, "--search")
     return cmd
 
 
@@ -449,9 +500,6 @@ def run_agent_once(
         stderr=subprocess.STDOUT,
         bufsize=1,
     )
-    if stdin_payload is not None and process.stdin is not None:
-        process.stdin.write(stdin_payload)
-        process.stdin.close()
 
     output_chunks: list[str] = []
 
@@ -463,8 +511,26 @@ def run_agent_once(
                 handle.write(line)
                 handle.flush()
 
+    # Read stdout before writing stdin. If we write a large prompt first, `codex` may print
+    # to stdout before consuming stdin; an unread stdout pipe can fill and deadlock both sides.
     reader = threading.Thread(target=stream_output, daemon=True)
     reader.start()
+
+    stdin_note = ""
+    if stdin_payload is not None and process.stdin is not None:
+        try:
+            process.stdin.write(stdin_payload)
+        except BrokenPipeError:
+            stdin_note = (
+                "\n[autoresearch] BrokenPipeError while writing stdin: the agent process exited "
+                "early (often missing/invalid API key, CLI error, or crash). "
+                "See captured stdout above and exit_code in the summary.\n"
+            )
+        finally:
+            try:
+                process.stdin.close()
+            except BrokenPipeError:
+                pass
 
     last_snapshot_text: str | None = None
     while process.poll() is None:
@@ -486,7 +552,7 @@ def run_agent_once(
         last_snapshot_text=last_snapshot_text,
     )
 
-    stdout_text = "".join(output_chunks)
+    stdout_text = "".join(output_chunks) + stdin_note
     elapsed_s = round(time.time() - start_ts, 3)
     combined_output = stdout_text
     log_paths = write_attempt_logs(
@@ -538,6 +604,67 @@ def update_runner_state(
     atomic_write_json(paths.state_path, state)
 
 
+def run_verification_passes(
+    *,
+    args: argparse.Namespace,
+    paths: RunnerPaths,
+    state: dict[str, Any],
+    plan_path: Path,
+    workspace: Path,
+    plan_text: str,
+    attempt_index: int,
+    previous_agent_status: dict[str, Any] | None,
+) -> tuple[int, bool]:
+    """Run N verification attempts after a *completed* status. Returns (attempt_index, all_passed)."""
+    n = int(getattr(args, "completion_verification_attempts", 0) or 0)
+    if n <= 0:
+        return attempt_index, True
+
+    prev = previous_agent_status
+    for v in range(1, n + 1):
+        attempt_index += 1
+        prompt = render_verification_prompt(
+            plan_path=plan_path,
+            workspace=workspace,
+            paths=paths,
+            plan_text=plan_text,
+            previous_agent_status=prev,
+            verification_index=v,
+            verification_total=n,
+        )
+        prompt_path = write_prompt_snapshot(prompt, paths, attempt_index)
+        print(
+            f"Starting verification {v}/{n} (attempt {attempt_index}) with prompt snapshot: {prompt_path}"
+        )
+        attempt_payload = run_agent_once(
+            agent=args.agent,
+            workspace=workspace,
+            paths=paths,
+            prompt=prompt,
+            attempt_index=attempt_index,
+            model=args.model,
+            reasoning_effort=args.reasoning_effort,
+            codex_search=args.codex_search,
+            keep_full_log=args.full_agent_log,
+            max_log_chars=args.max_log_chars,
+        )
+        attempt_payload["prompt_path"] = str(prompt_path)
+        attempt_payload["kind"] = "verification"
+        attempt_payload["verification_index"] = v
+        state["attempts"].append(attempt_payload)
+        atomic_write_json(paths.state_path, state)
+
+        st = load_agent_status(paths.agent_status_path)
+        prev = st
+        if st is None or st.get("status") != "completed":
+            return attempt_index, False
+        if bool(getattr(args, "verification_require_exit_zero", False)) and attempt_payload.get(
+            "exit_code"
+        ) != 0:
+            return attempt_index, False
+    return attempt_index, True
+
+
 def run_loop(args: argparse.Namespace) -> int:
     plan_path = Path(args.plan).resolve()
     workspace = Path(args.workspace).resolve()
@@ -574,14 +701,52 @@ def run_loop(args: argparse.Namespace) -> int:
             return 2
 
         current_agent_status = load_agent_status(paths.agent_status_path)
-        if current_agent_status is not None and current_agent_status.get("status") == "completed":
+
+        if current_agent_status is not None and current_agent_status.get("status") == "abandoned":
             update_runner_state(
                 state,
                 paths,
-                runner_status="completed",
-                terminal_reason="agent_marked_completed",
+                runner_status="abandoned",
+                terminal_reason="agent_marked_abandoned",
             )
-            return 0
+            return EXIT_ABANDONED
+
+        if current_agent_status is not None and current_agent_status.get("status") == "completed":
+            if bool(getattr(args, "trust_existing_completed", True)):
+                n_verify = int(getattr(args, "completion_verification_attempts", 0) or 0)
+                if n_verify > 0:
+                    attempt_index, verify_ok = run_verification_passes(
+                        args=args,
+                        paths=paths,
+                        state=state,
+                        plan_path=plan_path,
+                        workspace=workspace,
+                        plan_text=plan_text,
+                        attempt_index=attempt_index,
+                        previous_agent_status=current_agent_status,
+                    )
+                    if verify_ok:
+                        update_runner_state(
+                            state,
+                            paths,
+                            runner_status="completed",
+                            terminal_reason="agent_marked_completed",
+                        )
+                        return 0
+                    print(
+                        f"Verification failed or incomplete after {n_verify} pass(es). "
+                        f"Sleeping {args.retry_delay_seconds:.1f}s before next main attempt."
+                    )
+                    time.sleep(args.retry_delay_seconds)
+                    continue
+                update_runner_state(
+                    state,
+                    paths,
+                    runner_status="completed",
+                    terminal_reason="agent_marked_completed",
+                )
+                return 0
+
         if (
             current_agent_status is not None
             and current_agent_status.get("status") == "blocked"
@@ -620,11 +785,49 @@ def run_loop(args: argparse.Namespace) -> int:
             max_log_chars=args.max_log_chars,
         )
         attempt_payload["prompt_path"] = str(prompt_path)
+        attempt_payload["kind"] = "main"
         state["attempts"].append(attempt_payload)
         atomic_write_json(paths.state_path, state)
 
         current_agent_status = load_agent_status(paths.agent_status_path)
-        if current_agent_status is not None and current_agent_status.get("status") in TERMINAL_AGENT_STATUSES:
+        previous_agent_status = current_agent_status
+
+        if current_agent_status is not None and current_agent_status.get("status") == "abandoned":
+            update_runner_state(
+                state,
+                paths,
+                runner_status="abandoned",
+                terminal_reason="agent_marked_abandoned",
+            )
+            return EXIT_ABANDONED
+
+        if current_agent_status is not None and current_agent_status.get("status") == "completed":
+            n_verify = int(getattr(args, "completion_verification_attempts", 0) or 0)
+            if n_verify > 0:
+                attempt_index, verify_ok = run_verification_passes(
+                    args=args,
+                    paths=paths,
+                    state=state,
+                    plan_path=plan_path,
+                    workspace=workspace,
+                    plan_text=plan_text,
+                    attempt_index=attempt_index,
+                    previous_agent_status=current_agent_status,
+                )
+                if verify_ok:
+                    update_runner_state(
+                        state,
+                        paths,
+                        runner_status="completed",
+                        terminal_reason="agent_marked_completed",
+                    )
+                    return 0
+                print(
+                    f"Verification failed or incomplete after main attempt marked completed. "
+                    f"Sleeping {args.retry_delay_seconds:.1f}s before next attempt."
+                )
+                time.sleep(args.retry_delay_seconds)
+                continue
             update_runner_state(
                 state,
                 paths,
@@ -695,6 +898,24 @@ def parse_args() -> argparse.Namespace:
         "--stop-on-blocked",
         action="store_true",
         help="Treat agent_status=blocked as terminal. Default is to retry on the next loop.",
+    )
+    parser.add_argument(
+        "--completion-verification-attempts",
+        type=int,
+        default=0,
+        help="After status=completed, run this many verification-only attempts before finishing the plan.",
+    )
+    parser.add_argument(
+        "--verification-require-exit-zero",
+        action="store_true",
+        help="Each verification attempt must exit with code 0 to count as passed.",
+    )
+    parser.add_argument(
+        "--trust-existing-completed",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="If agent_status is already completed at loop start, accept it (after optional verifications). "
+        "Use --no-trust-existing-completed to always run at least one main attempt when resuming.",
     )
     return parser.parse_args()
 

@@ -56,7 +56,15 @@ def save_queue_state(path: Path, state: dict[str, Any]) -> None:
 
 
 def discover_plans(plans_dir: Path) -> list[Path]:
-    return sorted(path.resolve() for path in plans_dir.rglob("*.md") if path.is_file())
+    root = plans_dir.resolve()
+    out: list[Path] = []
+    for path in root.rglob("*.md"):
+        if not path.is_file():
+            continue
+        if path.name.lower() == "readme.md":
+            continue
+        out.append(path.resolve())
+    return sorted(out)
 
 
 def plan_run_dir(queue_paths: QueuePaths, plans_dir: Path, plan_path: Path) -> Path:
@@ -76,6 +84,24 @@ def is_plan_completed(run_dir: Path) -> bool:
     except Exception:
         return False
     return state.get("status") == "completed"
+
+
+def is_plan_finished(run_dir: Path, *, advance_on_abandoned: bool) -> bool:
+    """True if the queue should advance past this plan (completed, or abandoned when allowed)."""
+    state_path = run_dir / "runner_state.json"
+    if not state_path.exists():
+        return False
+    try:
+        with state_path.open("r", encoding="utf-8") as handle:
+            state = json.load(handle)
+    except Exception:
+        return False
+    status = state.get("status")
+    if status == "completed":
+        return True
+    if status == "abandoned" and advance_on_abandoned:
+        return True
+    return False
 
 
 def update_known_plans(state: dict[str, Any], plans_dir: Path, queue_paths: QueuePaths, plans: list[Path]) -> None:
@@ -106,6 +132,9 @@ def build_agent_namespace(args: argparse.Namespace, plan_path: Path, run_dir: Pa
         full_agent_log=args.full_agent_log,
         max_log_chars=args.max_log_chars,
         stop_on_blocked=args.stop_on_blocked,
+        completion_verification_attempts=getattr(args, "completion_verification_attempts", 0),
+        verification_require_exit_zero=getattr(args, "verification_require_exit_zero", False),
+        trust_existing_completed=getattr(args, "trust_existing_completed", True),
     )
 
 
@@ -128,7 +157,12 @@ def run_queue(args: argparse.Namespace) -> int:
         update_known_plans(state, plans_dir, queue_paths, plans)
         save_queue_state(queue_paths.state_path, state)
 
-        pending_plans = [plan for plan in plans if not is_plan_completed(plan_run_dir(queue_paths, plans_dir, plan))]
+        advance_ab = bool(getattr(args, "advance_on_abandoned", True))
+        pending_plans = [
+            plan
+            for plan in plans
+            if not is_plan_finished(plan_run_dir(queue_paths, plans_dir, plan), advance_on_abandoned=advance_ab)
+        ]
         if not pending_plans:
             state["current_plan"] = None
             save_queue_state(queue_paths.state_path, state)
@@ -150,8 +184,18 @@ def run_queue(args: argparse.Namespace) -> int:
         print(f"Running plan: {next_plan}")
         exit_code = run_loop(build_agent_namespace(args, next_plan, next_run_dir))
 
-        if is_plan_completed(next_run_dir):
-            state["plans"][str(next_plan)]["status"] = "completed"
+        rd = plan_run_dir(queue_paths, plans_dir, next_plan)
+        if is_plan_finished(rd, advance_on_abandoned=advance_ab):
+            st_path = rd / "runner_state.json"
+            try:
+                inner = json.loads(st_path.read_text(encoding="utf-8"))
+                inner_status = inner.get("status")
+            except Exception:
+                inner_status = None
+            if inner_status == "abandoned":
+                state["plans"][str(next_plan)]["status"] = "abandoned"
+            else:
+                state["plans"][str(next_plan)]["status"] = "completed"
         else:
             state["plans"][str(next_plan)]["status"] = f"retry_pending_exit_{exit_code}"
         save_queue_state(queue_paths.state_path, state)
@@ -176,6 +220,29 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-log-chars", type=int, default=8000)
     parser.add_argument("--stop-on-blocked", action="store_true")
     parser.add_argument("--exit-when-idle", action="store_true")
+    parser.add_argument(
+        "--completion-verification-attempts",
+        type=int,
+        default=0,
+        help="After status=completed, run this many verification-only attempts before finishing the plan.",
+    )
+    parser.add_argument(
+        "--verification-require-exit-zero",
+        action="store_true",
+        help="Each verification attempt must exit with code 0 to count as passed.",
+    )
+    parser.add_argument(
+        "--trust-existing-completed",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="If agent_status is already completed at loop start, accept it (after optional verifications).",
+    )
+    parser.add_argument(
+        "--advance-on-abandoned",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="When runner_state is abandoned, advance the queue to the next plan.",
+    )
     return parser.parse_args()
 
 
